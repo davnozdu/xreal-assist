@@ -127,9 +127,8 @@ if [ -z "$QUESTION" ]; then
     else
         "$CAP" beep start 2>/dev/null || true
         log "listening via unified xrealdict daemon (@xrealdict)"
-        "$DICT" set keep 0 >/dev/null 2>&1 || true
-        "$DICT" set lang ru >/dev/null 2>&1 || true
-        "$DICT" set max 15 >/dev/null 2>&1 || true
+        # No "set": xrealdict settings are global for the shared daemon (keyboard dictation uses
+        # the same one), so the take uses the user's dictation settings (lang/keep/max) as they are.
         QUESTION=$("$DICT" 2>>"$LOG" || true)
         QUESTION=$(echo "$QUESTION" | tr -d '\r\n' | sed 's/^ *//;s/ *$//')
         if [ -z "$QUESTION" ]; then
