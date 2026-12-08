@@ -117,13 +117,19 @@ static int dict_is_recording(void) {
     return rec;
 }
 
+/* Double fork: the assist run is re-parented to init, so the main loop never has to reap with
+ * waitpid(-1), which used to steal the xreal-cap child that run_cap_sync() (HTTP thread) waits for. */
 static void spawn_assist(const char *arg) {
     pid_t pid = fork();
     if (pid == 0) {
-        setsid();
-        execl(ASSIST_BIN, "xreal-assist", arg, (char *)NULL);
-        _exit(127);
+        if (fork() == 0) {
+            setsid();
+            execl(ASSIST_BIN, "xreal-assist", arg, (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
     }
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
 /* ---------------- Companion HTTP API (port 8771 over USB 169.254.1.1) ---------------- */
@@ -180,7 +186,7 @@ static int run_cap_sync(const char *mode) {
     }
     if (pid < 0) return -1;
     int st = 0;
-    if (waitpid(pid, &st, 0) < 0) return -1;
+    while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return -1;
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
 
@@ -294,7 +300,6 @@ int main(void) {
             dict_hold_mode() ? "hold" : "toggle");
 
     while (!g_stop) {
-        while (waitpid(-1, NULL, WNOHANG) > 0) {}
         /* Try opening pose shm if not yet mapped */
         if (!sh) {
             int pfd = open(POSE_SHM, O_RDONLY);

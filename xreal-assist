@@ -112,6 +112,9 @@ if [ "$mode" = "screen" ] || [ "$mode" = "photo" ]; then
     printf 'mode=%s\ntime=%s\n' "$mode" "$(date +%s)" > "$LAST_META" 2>/dev/null || true
     ASK_IMG="--image=$IMG"
     ASK_RESET="--reset-history"
+elif [ "$mode" = "followup" ] && [ -f "$HIST" ] && [ -s "$LAST_IMG" ]; then
+    # The RAM history keeps text only: re-attach the dialog's picture so follow-ups can see it.
+    ASK_IMG="--image=$LAST_IMG"
 fi
 
 # 2. Question: CLI arg, preset prompt (if prompt_mode=preset on new shot), or voice via xrealdict
