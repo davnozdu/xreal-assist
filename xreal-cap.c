@@ -37,6 +37,14 @@ static inline void yuv_to_rgb(int y, int u, int v, uint8_t *r, uint8_t *g, uint8
     *b = clamp8((298 * c + 516 * d + 128) >> 8);
 }
 
+/* Camera (IMX681 ISP) output is full-range BT.601 (JFIF), unlike the DP screen path */
+static inline void yuv_to_rgb_full(int y, int u, int v, uint8_t *r, uint8_t *g, uint8_t *b) {
+    int d = u - 128, e = v - 128;
+    *r = clamp8((256 * y + 359 * e + 128) >> 8);
+    *g = clamp8((256 * y - 88 * d - 183 * e + 128) >> 8);
+    *b = clamp8((256 * y + 454 * d + 128) >> 8);
+}
+
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
@@ -354,10 +362,15 @@ static void on_cam_frame(const als_rgb_frame_t *info, uint32_t a1, uint64_t phy,
             uint32_t w = info->width, h = info->height;
             uint32_t st = (ext && ext[15] >= w && ext[15] <= 8192) ? ext[15] : w;
             const uint8_t *y = (const uint8_t *)info->vir_addr;
-            /* res 9 is planar YUV 4:2:2: Y (st*h), U ((st/2)*h), V ((st/2)*h) */
-            int has_uv = (info->data_size >= st * h * 2);
-            const uint8_t *u = has_uv ? (y + (size_t)st * h) : NULL;
-            const uint8_t *v = has_uv ? (u + (size_t)(st / 2) * h) : NULL;
+            /* res 9 is planar 4:2:0 with non-contiguous planes (measured on raw dumps):
+             * U at Y_end + 8448, V at Y_end + 779008, chroma stride 1008. See xreal-als. */
+            uint32_t cs = (ext && ext[16] >= w / 2 && ext[16] <= 4096) ? ext[16] : (st / 2);
+            size_t y_end = (size_t)st * h;
+            size_t u_off = y_end, v_off = y_end + (size_t)cs * (h / 2);
+            if (w == 2016 && h == 1512 && st == 2016 && cs == 1008) { u_off = y_end + 8448; v_off = y_end + 779008; }
+            int has_uv = (info->data_size >= v_off + (size_t)cs * (h / 2));
+            const uint8_t *u = has_uv ? (y + u_off) : NULL;
+            const uint8_t *v = has_uv ? (y + v_off) : NULL;
             int step = (w >= 1600) ? 3 : 2;
             int ow = (int)(w / step), oh = (int)(h / step);
             uint8_t *rgb = (uint8_t *)malloc((size_t)ow * oh * 3);
@@ -366,10 +379,10 @@ static void on_cam_frame(const als_rgb_frame_t *info, uint32_t a1, uint64_t phy,
                 for (int i = 0; i < ow; i++) {
                     uint32_t sx = (uint32_t)(i * step);
                     int yv = y[(size_t)sy * st + sx];
-                    int uv = has_uv ? u[(size_t)sy * (st / 2) + (sx / 2)] : 128;
-                    int vv = has_uv ? v[(size_t)sy * (st / 2) + (sx / 2)] : 128;
+                    int uv = has_uv ? u[(size_t)(sy / 2) * cs + (sx / 2)] : 128;
+                    int vv = has_uv ? v[(size_t)(sy / 2) * cs + (sx / 2)] : 128;
                     uint8_t *dst = rgb + ((size_t)j * ow + i) * 3;
-                    yuv_to_rgb(yv, uv, vv, &dst[0], &dst[1], &dst[2]);
+                    yuv_to_rgb_full(yv, uv, vv, &dst[0], &dst[1], &dst[2]);
                 }
             }
             g_cam_rc = write_ppm(g_cam_out, rgb, ow, oh);
