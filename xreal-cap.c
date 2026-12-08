@@ -52,8 +52,110 @@ static int save_rgb_jpeg(const char *path, const uint8_t *rgb, int w, int h, int
     return stbi_write_jpg(path, w, h, 3, rgb, quality) ? 0 : -1;
 }
 
+static double mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+/* ---- Fast path: firmware libjpeg-turbo 3.0.3 (NEON) straight from the I420 planes ----
+ * There is no hardware JPEG encoder on this firmware (no venc block in the kernel, see
+ * frameprobe/xreal_live_video_report.md), so this is the fastest encoder available: no RGB
+ * conversion, SIMD DCT/Huffman. 'limited' = 16..235 video range (DP screen): expanded to the
+ * full JFIF range through LUTs first; camera frames are already full range. */
+typedef void *tjhandle_t;
+#define TJINIT_COMPRESS_ 0
+#define TJPARAM_QUALITY_ 3
+#define TJPARAM_SUBSAMP_ 4
+#define TJSAMP_420_      2
+static struct {
+    int tried;
+    tjhandle_t (*init)(int);
+    int (*set)(tjhandle_t, int, int);
+    int (*planes)(tjhandle_t, const unsigned char *const *, int, const int *, int, unsigned char **, size_t *);
+    void (*tfree)(void *);
+    void (*destroy)(tjhandle_t);
+    char *(*err)(tjhandle_t);
+} g_tj;
+
+static int tj_load(void) {
+    if (g_tj.tried) return g_tj.planes ? 0 : -1;
+    g_tj.tried = 1;
+    void *lib = dlopen("libturbojpeg.so.0", RTLD_NOW);
+    if (!lib) lib = dlopen("/lib/libturbojpeg.so", RTLD_NOW);
+    if (!lib) lib = dlopen("/usr/lib/libturbojpeg.so", RTLD_NOW);
+    if (!lib) return -1;
+    g_tj.init    = (tjhandle_t (*)(int))dlsym(lib, "tj3Init");
+    g_tj.set     = (int (*)(tjhandle_t, int, int))dlsym(lib, "tj3Set");
+    g_tj.tfree   = (void (*)(void *))dlsym(lib, "tj3Free");
+    g_tj.destroy = (void (*)(tjhandle_t))dlsym(lib, "tj3Destroy");
+    g_tj.err     = (char *(*)(tjhandle_t))dlsym(lib, "tj3GetErrorStr");
+    g_tj.planes  = (int (*)(tjhandle_t, const unsigned char *const *, int, const int *, int, unsigned char **, size_t *))
+                   dlsym(lib, "tj3CompressFromYUVPlanes8");
+    if (!g_tj.init || !g_tj.set || !g_tj.tfree || !g_tj.destroy || !g_tj.planes) { g_tj.planes = NULL; return -1; }
+    return 0;
+}
+
+static int tj_save_i420(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
+                        int w, int h, int sy, int sc, int limited, int quality) {
+    if (tj_load() != 0) return -1;
+    double t0 = mono_ms();
+    int cw = (w + 1) / 2, ch = (h + 1) / 2;
+    uint8_t *ex = NULL;
+    const unsigned char *pl[3] = { y, u, v };
+    int st[3] = { sy, sc, sc };
+    if (limited) {
+        uint8_t ly[256], lc[256];
+        for (int i = 0; i < 256; i++) {
+            int a = ((i - 16) * 255 + 109) / 219;
+            int b = ((i - 128) * 255 + (i >= 128 ? 112 : -112)) / 224 + 128;
+            ly[i] = clamp8(a);
+            lc[i] = clamp8(b);
+        }
+        ex = (uint8_t *)malloc((size_t)w * h + 2 * (size_t)cw * ch);
+        if (!ex) return -1;
+        uint8_t *dy = ex, *du = ex + (size_t)w * h, *dv = du + (size_t)cw * ch;
+        for (int j = 0; j < h; j++) {
+            const uint8_t *s = y + (size_t)j * sy; uint8_t *d = dy + (size_t)j * w;
+            for (int i = 0; i < w; i++) d[i] = ly[s[i]];
+        }
+        for (int j = 0; j < ch; j++) {
+            const uint8_t *su = u + (size_t)j * sc, *sv = v + (size_t)j * sc;
+            uint8_t *eu = du + (size_t)j * cw, *ev = dv + (size_t)j * cw;
+            for (int i = 0; i < cw; i++) { eu[i] = lc[su[i]]; ev[i] = lc[sv[i]]; }
+        }
+        pl[0] = dy; pl[1] = du; pl[2] = dv;
+        st[0] = w; st[1] = cw; st[2] = cw;
+    }
+    double t1 = mono_ms();
+    tjhandle_t hd = g_tj.init(TJINIT_COMPRESS_);
+    int rc = -1;
+    if (hd && g_tj.set(hd, TJPARAM_QUALITY_, quality) == 0 && g_tj.set(hd, TJPARAM_SUBSAMP_, TJSAMP_420_) == 0) {
+        unsigned char *jpg = NULL;
+        size_t jsz = 0;
+        if (g_tj.planes(hd, pl, w, st, h, &jpg, &jsz) == 0 && jpg && jsz > 0) {
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                rc = (fwrite(jpg, 1, jsz, f) == jsz) ? 0 : -1;
+                if (fclose(f) != 0) rc = -1;
+            }
+            fprintf(stderr, "[xreal-cap] turbojpeg %dx%d Q%d %zu B: range %.0f ms, encode+write %.0f ms\n",
+                    w, h, quality, jsz, t1 - t0, mono_ms() - t1);
+        } else {
+            fprintf(stderr, "[xreal-cap] turbojpeg failed: %s\n", g_tj.err ? g_tj.err(hd) : "?");
+        }
+        if (jpg) g_tj.tfree(jpg);
+    }
+    if (hd) g_tj.destroy(hd);
+    free(ex);
+    return rc;
+}
+
 static int save_yuv420_jpeg(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
                             int w, int h, int sy, int sc, int quality) {
+    /* DP screen frames: limited range */
+    if (tj_save_i420(path, y, u, v, w, h, sy, sc, 1, quality) == 0) return 0;
+    double t0 = mono_ms();
     uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3);
     if (!rgb) return -1;
     for (int j = 0; j < h; j++) {
@@ -68,6 +170,7 @@ static int save_yuv420_jpeg(const char *path, const uint8_t *y, const uint8_t *u
     }
     int rc = save_rgb_jpeg(path, rgb, w, h, quality);
     free(rgb);
+    fprintf(stderr, "[xreal-cap] stb fallback %dx%d: %.0f ms\n", w, h, mono_ms() - t0);
     return rc;
 }
 
