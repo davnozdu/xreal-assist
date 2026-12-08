@@ -1,0 +1,9 @@
+target/
+xreal-ask/target/
+xreal-cap
+xreal-assistd
+*.jpg
+*.png
+*.ppm
+*.conf
+*.log

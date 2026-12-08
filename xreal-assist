@@ -1,0 +1,165 @@
+#!/bin/sh
+# xreal-assist - Visual Voice Assistant orchestrator for XREAL One Pro
+# Modes:
+#   xreal-assist screen   [question]  capture screen + start new dialog (voice or preset)
+#   xreal-assist photo    [question]  capture IMX681 camera + start new dialog
+#   xreal-assist followup [question]  ask a follow-up in the active RAM dialog (no new image)
+#   xreal-assist stop                 confirm & send active voice recording
+#   xreal-assist end                  end active dialog and wipe RAM history
+#   xreal-assist cancel               cancel active recording
+set -u
+
+BASE=/usrdata/opt/var/assist
+CAP="$BASE/xreal-cap"
+ASK="$BASE/xreal-ask"
+if [ -x /usrdata/opt/bin/xrealdict ]; then
+    DICT=/usrdata/opt/bin/xrealdict
+else
+    DICT=/usrdata/opt/var/asr/xrealdict
+fi
+TTS=/usrdata/opt/var/tts/xrealtts
+CONF=/usrdata/opt/var/assist.conf
+LOCK=/tmp/xreal_assist.lock
+HIST=/tmp/xreal_assist_hist.json
+LAST_DIALOG=/tmp/xreal_assist_last_dialog.json
+IMG=/tmp/xreal_assist_img.jpg
+LAST_IMG=/tmp/xreal_assist_last.jpg
+LAST_META=/tmp/xreal_assist_last.meta
+LOG=/usrdata/opt/var/log/assist.log
+
+mkdir -p /usrdata/opt/var/log
+
+log() {
+    echo "$(date +%H:%M:%S) [xreal-assist] $*" >> "$LOG"
+    echo "[xreal-assist] $*" >&2
+}
+
+cfg_get() {
+    key=$1; def=$2
+    if [ -f "$CONF" ]; then
+        val=$(grep "^${key}=" "$CONF" | head -n 1 | cut -d= -f2- | tr -d '\r')
+        [ -n "$val" ] && { echo "$val"; return; }
+    fi
+    echo "$def"
+}
+
+ensure_dns() {
+    if ! head -n 1 /etc/resolv.conf 2>/dev/null | grep -q "1.1.1.1"; then
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf 2>/dev/null || true
+    fi
+}
+
+mode=${1:-screen}
+shift 2>/dev/null || true
+
+case "$mode" in
+    stop)
+        "$DICT" stop 2>/dev/null || true
+        log "sent stop to xrealdict daemon (confirm)"
+        exit 0
+        ;;
+    end)
+        rm -f "$HIST" "$IMG"
+        "$CAP" beep err 2>/dev/null || true
+        log "dialog ended, RAM history cleared"
+        exit 0
+        ;;
+    cancel)
+        "$DICT" cancel 2>/dev/null || true
+        rm -f "$LOCK" "$IMG"
+        "$CAP" beep err 2>/dev/null || true
+        log "cancelled"
+        exit 0
+        ;;
+    screen|photo|followup)
+        ;;
+    *)
+        echo "Usage: xreal-assist <screen|photo|followup|stop|end|cancel> [optional_text_question]" >&2
+        exit 1
+        ;;
+esac
+
+if [ -f "$LOCK" ]; then
+    oldpid=$(cat "$LOCK" 2>/dev/null || true)
+    if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+        log "already running (pid=$oldpid), stopping dictation if active"
+        "$DICT" stop 2>/dev/null || true
+        exit 0
+    fi
+fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK" "$IMG"' EXIT
+
+VOICE=$(cfg_get voice xenia)
+PROMPT_MODE=$(cfg_get prompt_mode voice)
+DEFAULT_PROMPT=$(cfg_get default_prompt "Что изображено на этом снимке? Ответь кратко на русском.")
+
+log "start mode=$mode prompt_mode=$PROMPT_MODE"
+rm -f "$IMG"
+
+# 1. Capture image for screen/photo modes
+ASK_IMG=""
+ASK_RESET=""
+if [ "$mode" = "screen" ] || [ "$mode" = "photo" ]; then
+    if ! "$CAP" "$mode" "$IMG" 2>>"$LOG"; then
+        log "capture $mode failed"
+        "$CAP" beep err 2>/dev/null || true
+        "$TTS" --voice="$VOICE" --freq=1584 --play "Не удалось сделать снимок." 2>>"$LOG" || true
+        exit 1
+    fi
+    log "captured $IMG ($(wc -c < "$IMG" 2>/dev/null || echo 0) bytes)"
+    cp -f "$IMG" "$LAST_IMG" 2>/dev/null || true
+    printf 'mode=%s\ntime=%s\n' "$mode" "$(date +%s)" > "$LAST_META" 2>/dev/null || true
+    ASK_IMG="--image=$IMG"
+    ASK_RESET="--reset-history"
+fi
+
+# 2. Question: CLI arg, preset prompt (if prompt_mode=preset on new shot), or voice via xrealdict
+QUESTION="$*"
+if [ -z "$QUESTION" ]; then
+    if [ "$mode" != "followup" ] && [ "$PROMPT_MODE" = "preset" ]; then
+        QUESTION="$DEFAULT_PROMPT"
+        "$CAP" beep send 2>/dev/null || true
+        log "using preset prompt: $QUESTION"
+    else
+        "$CAP" beep start 2>/dev/null || true
+        log "listening via unified xrealdict daemon (@xrealdict)"
+        "$DICT" set keep 0 >/dev/null 2>&1 || true
+        "$DICT" set lang ru >/dev/null 2>&1 || true
+        "$DICT" set max 15 >/dev/null 2>&1 || true
+        QUESTION=$("$DICT" 2>>"$LOG" || true)
+        QUESTION=$(echo "$QUESTION" | tr -d '\r\n' | sed 's/^ *//;s/ *$//')
+        if [ -z "$QUESTION" ]; then
+            log "empty speech, aborting"
+            "$CAP" beep err 2>/dev/null || true
+            exit 1
+        fi
+        log "recognized: $QUESTION"
+        "$CAP" beep send 2>/dev/null || true
+    fi
+else
+    log "cli question: $QUESTION"
+fi
+
+# 3. Query LLM (Ollama / DeepSeek / custom OpenAI-compatible) with RAM dialog history
+ensure_dns
+ANSWER=$("$ASK" --config="$CONF" --history="$HIST" $ASK_RESET $ASK_IMG "$QUESTION" 2>>"$LOG")
+rc=$?
+rm -f "$IMG"
+if [ "$rc" -ne 0 ] || [ -z "$ANSWER" ]; then
+    log "xreal-ask failed (rc=$rc)"
+    "$CAP" beep err 2>/dev/null || true
+    "$TTS" --voice="$VOICE" --freq=1584 --play "Ошибка сети или модели." 2>>"$LOG" || true
+    exit 1
+fi
+log "answer: $ANSWER"
+[ -f "$HIST" ] && cp -f "$HIST" "$LAST_DIALOG" 2>/dev/null || true
+
+# 4. Speak answer via xrealtts (48 kHz -> xreal_audiod mixer, then unload!)
+# If LLM already placed '+' stress marks, pass --no-stress so stress.bin is not even mapped!
+TTS_FLAGS=""
+case "$ANSWER" in
+    *+*) TTS_FLAGS="--no-stress" ;;
+esac
+"$TTS" --voice="$VOICE" --freq=1584 --threads=4 $TTS_FLAGS --play "$ANSWER" 2>>"$LOG"
+log "done"

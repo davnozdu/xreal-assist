@@ -1,0 +1,3 @@
+#!/bin/sh
+[ -n "$(pidof xreal-assistd)" ] && exit 0
+exec /usrdata/opt/var/assist/xreal-assistd >/usrdata/opt/var/log/assistd.log 2>&1
