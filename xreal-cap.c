@@ -37,32 +37,30 @@ static inline void yuv_to_rgb(int y, int u, int v, uint8_t *r, uint8_t *g, uint8
     *b = clamp8((298 * c + 516 * d + 128) >> 8);
 }
 
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
+static int save_rgb_jpeg(const char *path, const uint8_t *rgb, int w, int h, int quality) {
+    return stbi_write_jpg(path, w, h, 3, rgb, quality) ? 0 : -1;
+}
+
 static int save_yuv420_jpeg(const char *path, const uint8_t *y, const uint8_t *u, const uint8_t *v,
                             int w, int h, int sy, int sc, int quality) {
-    void *tjlib = dlopen("/lib/libturbojpeg.so", RTLD_LAZY);
-    if (!tjlib) tjlib = dlopen("/usr/lib/libturbojpeg.so", RTLD_LAZY);
-    if (!tjlib) tjlib = dlopen("libturbojpeg.so.0", RTLD_LAZY);
-    if (!tjlib) return -1;
-    void *(*pInit)(void) = dlsym(tjlib, "tjInitCompress");
-    int (*pComp)(void *, const uint8_t **, int, const int *, int, int, uint8_t **, unsigned long *, int, int) = dlsym(tjlib, "tjCompressFromYUVPlanes");
-    int (*pDest)(void *) = dlsym(tjlib, "tjDestroy");
-    void (*pFree)(uint8_t *) = dlsym(tjlib, "tjFree");
-    if (!pInit || !pComp || !pDest || !pFree) return -1;
-    void *hnd = pInit();
-    if (!hnd) return -1;
-    const uint8_t *planes[3] = { y, u, v };
-    int strides[3] = { sy, sc, sc };
-    uint8_t *jbuf = NULL;
-    unsigned long jsz = 0;
-    int rc = pComp(hnd, planes, w, strides, h, 2 /* TJSAMP_420 */, &jbuf, &jsz, quality, 0);
-    pDest(hnd);
-    if (rc != 0 || !jbuf || jsz == 0) { if (jbuf) pFree(jbuf); return -1; }
-    FILE *f = fopen(path, "wb");
-    if (!f) { pFree(jbuf); return -1; }
-    size_t wr = fwrite(jbuf, 1, (size_t)jsz, f);
-    fclose(f);
-    pFree(jbuf);
-    return (wr == (size_t)jsz) ? 0 : -1;
+    uint8_t *rgb = (uint8_t *)malloc((size_t)w * (size_t)h * 3);
+    if (!rgb) return -1;
+    for (int j = 0; j < h; j++) {
+        const uint8_t *ry = y + (size_t)j * (size_t)sy;
+        const uint8_t *ru = u + (size_t)(j >> 1) * (size_t)sc;
+        const uint8_t *rv = v + (size_t)(j >> 1) * (size_t)sc;
+        uint8_t *dst = rgb + (size_t)j * (size_t)w * 3;
+        for (int i = 0; i < w; i++) {
+            int cx = i >> 1;
+            yuv_to_rgb(ry[i], ru[cx], rv[cx], &dst[i * 3 + 0], &dst[i * 3 + 1], &dst[i * 3 + 2]);
+        }
+    }
+    int rc = save_rgb_jpeg(path, rgb, w, h, quality);
+    free(rgb);
+    return rc;
 }
 
 static int ends_with_jpg(const char *p) {
@@ -288,11 +286,14 @@ static int capture_dp(const char *out_path) {
     const uint8_t *vy = (const uint8_t *)r64(f, 0x10);
     const uint8_t *vu = (const uint8_t *)r64(f, 0x18);
     const uint8_t *vv = (const uint8_t *)r64(f, 0x20);
+    uint32_t fmt = r32(f, 0x00);
     uint32_t w = r32(f, 0x04), h = r32(f, 0x08);
+    uint32_t sy = r32(f, 0x70), su = r32(f, 0x74), sv = r32(f, 0x78);
+    fprintf(stderr, "[xreal-cap] NRDpGetFrame fmt=%u w=%u h=%u sy=%u su=%u sv=%u paY=%llx paU=%llx paV=%llx\n",
+            fmt, w, h, sy, su, sv, (unsigned long long)r64(f, 0x28), (unsigned long long)r64(f, 0x30), (unsigned long long)r64(f, 0x38));
     if (w < 320 || w > 3840 || h < 200 || h > 2160) { w = 1920; h = 1080; }
-    uint32_t sy = r32(f, 0x70), sc = r32(f, 0x74);
     if (sy < w || sy > 8192) sy = w;
-    if (sc < w / 2 || sc > 8192) sc = sy / 2;
+    uint32_t sc = (su >= w / 2 && su <= 8192) ? su : (sy / 2);
 
     int rc = 1;
     if (vy && vy != (const uint8_t *)-1) {
